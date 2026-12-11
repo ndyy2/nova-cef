@@ -24,7 +24,8 @@ enum class DownloadState
 	AWAITING_TRIGGER,
 	VERIFYING_CACHE,
 	DOWNLOADING,
-	COMPLETED
+	COMPLETED,
+	FAILED
 };
 
 class ResourceManager
@@ -54,6 +55,7 @@ public:
 	void OnManifestReceived(const std::string& manifestJson);
 	void MarkAsReadyToDownload();
 	void TriggerDownload();
+	void CheckDownloadTimeout();
 
 	void OnFileData(const FileDataPacket& packet);
 
@@ -63,10 +65,12 @@ public:
 
 	DownloadState GetState() const { return state_; }
 private:
+	void FailDownload(const std::string& filename);
 	bool LoadPakIntoVFS(const std::string& resourceName, const std::string& pakPath);
 
 	struct FileProgressData
 	{
+		std::string fileKey;
 		std::string fileName;
 		std::string fileHash;
 		size_t totalSize = 0;

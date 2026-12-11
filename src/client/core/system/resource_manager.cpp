@@ -177,6 +177,8 @@ void ResourceManager::OnDisconnect()
 	download_progress_.clear();
 	assembling_files_.clear();
 	expected_files_.clear();
+	if (download_dialog_)
+		download_dialog_->Reset();
 }
 
 void ResourceManager::SetMasterKey(const std::vector<uint8_t>& key)
@@ -297,6 +299,7 @@ void ResourceManager::TriggerDownload()
 
 			files_to_request.push_back({ resourceName, path });
 			FileProgressData progress;
+			progress.fileKey = MakeFileKey(resourceName, path);
 			progress.fileName = path;
 			progress.fileHash = server_hash;
 			progress.totalSize = static_cast<size_t>(server_size);
@@ -313,8 +316,11 @@ void ResourceManager::TriggerDownload()
 	}
 
 	if (!download_progress_.empty()) {
-		state_ = DownloadState::DOWNLOADING;
-		last_packet_time_ = std::chrono::steady_clock::now();
+		{
+			std::lock_guard<std::mutex> lock(download_mutex_);
+			last_packet_time_ = std::chrono::steady_clock::now();
+			state_ = DownloadState::DOWNLOADING;
+		}
 
 		std::vector<std::pair<std::string, size_t>> dialog_files;
 		for (const auto& p : download_progress_) {
@@ -334,16 +340,30 @@ void ResourceManager::TriggerDownload()
 	}
 }
 
+void ResourceManager::CheckDownloadTimeout()
+{
+	std::lock_guard<std::mutex> lock(download_mutex_);
+	if (state_ != DownloadState::DOWNLOADING)
+		return;
+
+	const auto elapsed = std::chrono::steady_clock::now() - last_packet_time_;
+	if (elapsed <= std::chrono::seconds(30))
+		return;
+
+	LOG_ERROR("[ResourceManager] Download timed out after 30s without FileData packets");
+	FailDownload("timeout");
+}
+
 void ResourceManager::OnFileData(const FileDataPacket& packet)
 {
+	std::lock_guard<std::mutex> lock(download_mutex_);
+
 	if (state_ != DownloadState::DOWNLOADING) {
 		LOG_WARN("[ResourceManager] Received FileData in wrong state: {}", static_cast<int>(state_.load()));
 		return;
 	}
 
 	last_packet_time_ = std::chrono::steady_clock::now();
-
-	std::lock_guard<std::mutex> lock(download_mutex_);
 
 	const std::string fileKey = MakeFileKey(packet.resourceName, packet.relativePath);
 
@@ -357,6 +377,9 @@ void ResourceManager::OnFileData(const FileDataPacket& packet)
 	}
 
 	const ExpectedFile& expected = expected_it->second;
+	for (const auto& progress : download_progress_)
+		if (progress.fileKey == fileKey && progress.isComplete)
+			return;
 
 	const size_t max_chunks = expected.size / kMinChunkBytes + 1;
 	if (packet.totalChunks == 0 || packet.totalChunks > max_chunks || packet.data.empty())
@@ -389,8 +412,8 @@ void ResourceManager::OnFileData(const FileDataPacket& packet)
 	{
 		if (packet.data.size() > expected.size - assembly.receivedBytes)
 		{
-			LOG_ERROR("[ResourceManager] '{}' exceeds its announced size ({} bytes), aborting this file", fileKey, expected.size);
-			assembling_files_.erase(fileKey);
+			LOG_ERROR("[ResourceManager] '{}' exceeds its announced size ({} bytes), aborting download", fileKey, expected.size);
+			FailDownload(packet.relativePath);
 			return;
 		}
 
@@ -399,14 +422,10 @@ void ResourceManager::OnFileData(const FileDataPacket& packet)
 		assembly.receivedBytes += packet.data.size();
 
 		for (size_t i = 0; i < download_progress_.size(); ++i) {
-			if (download_progress_[i].fileHash == expected.hash) {
+			if (download_progress_[i].fileKey == fileKey) {
 				auto& progress = download_progress_[i];
 				download_progress_[i].bytesReceived += packet.data.size();
 
-				int percentage = (progress.totalSize > 0)
-					? static_cast<int>((static_cast<double>(progress.bytesReceived) / progress.totalSize) * 100.0)
-					: 100;
-				
 				download_dialog_->Update(static_cast<uint32_t>(i), download_progress_[i].bytesReceived);
 			}
 		}
@@ -416,70 +435,72 @@ void ResourceManager::OnFileData(const FileDataPacket& packet)
 	{
 		LOG_INFO("[ResourceManager] All chunks received for '{}', assembling...", packet.relativePath);
 
-		std::vector<uint8_t> completeFile;
-		size_t totalSize = 0;
-		for (const auto& chunk : assembly.chunks) {
-			totalSize += chunk.size();
-		}
+		try {
+			std::vector<uint8_t> completeFile;
+			size_t totalSize = 0;
+			for (const auto& chunk : assembly.chunks) {
+				totalSize += chunk.size();
+			}
 
-		completeFile.reserve(totalSize);
+			completeFile.reserve(totalSize);
 
-		for (const auto& chunk : assembly.chunks) {
-			completeFile.insert(completeFile.end(), chunk.begin(), chunk.end());
-		}
+			for (const auto& chunk : assembly.chunks) {
+				completeFile.insert(completeFile.end(), chunk.begin(), chunk.end());
+			}
 
-		// Verify against the manifest, not against the hash carried by the packet itself.
-		std::string receivedHash = CalculateSHA256FromData(completeFile);
-		if (completeFile.size() != expected.size || receivedHash != expected.hash)
-		{
-			LOG_ERROR("[ResourceManager] Integrity check failed for '{}': expected {} ({} bytes), got {} ({} bytes)",
-				packet.relativePath, expected.hash, expected.size, receivedHash, completeFile.size());
-
+			// Release chunk buffers before hashing and decoding in the 32-bit game process.
 			assembling_files_.erase(fileKey);
 
-			for (auto& progress : download_progress_)
+			// Verify against the manifest, not against the hash carried by the packet itself.
+			std::string receivedHash = CalculateSHA256FromData(completeFile);
+			if (completeFile.size() != expected.size || receivedHash != expected.hash)
 			{
-				if (progress.fileName == packet.relativePath) {
-					progress.isComplete = false;
-					break;
-				}
+				LOG_ERROR("[ResourceManager] Integrity check failed for '{}': expected {} ({} bytes), got {} ({} bytes)",
+					packet.relativePath, expected.hash, expected.size, receivedHash, completeFile.size());
+
+				FailDownload(packet.relativePath);
+				return;
 			}
-			return;
-		}
 
-		// savePath was resolved and checked to stay inside the server cache when the file was requested.
-		const std::string savePath = expected.savePath.string();
+			// savePath was resolved and checked to stay inside the server cache when the file was requested.
+			const std::string savePath = expected.savePath.string();
 
-		try {
 			std::filesystem::create_directories(expected.savePath.parent_path());
 
 			std::ofstream outFile(expected.savePath, std::ios::binary | std::ios::trunc);
 			if (!outFile)
 			{
 				LOG_ERROR("[ResourceManager] Cannot open '{}' for writing", savePath);
-				assembling_files_.erase(fileKey);
+				FailDownload(packet.relativePath);
 				return;
 			}
 			outFile.write(reinterpret_cast<const char*>(completeFile.data()), completeFile.size());
 			outFile.close();
-
-			LOG_INFO("[ResourceManager] File '{}' saved successfully ({} bytes)", packet.relativePath, completeFile.size());
-
-			if (LoadPakIntoVFS(packet.resourceName, savePath))
-			{
-				LOG_INFO("[ResourceManager] Loaded '{}' into VFS", packet.resourceName);
+			if (!outFile) {
+				LOG_ERROR("[ResourceManager] Failed to write '{}' completely", savePath);
+				FailDownload(packet.relativePath);
+				return;
 			}
+			const auto saved_size = completeFile.size();
+			std::vector<uint8_t>().swap(completeFile);
+
+			LOG_INFO("[ResourceManager] File '{}' saved successfully ({} bytes)", packet.relativePath, saved_size);
+			if (!LoadPakIntoVFS(packet.resourceName, savePath))
+			{
+				LOG_ERROR("[ResourceManager] Resource '{}' could not be loaded; browsers will remain blocked", packet.resourceName);
+				FailDownload(packet.relativePath);
+				return;
+			}
+			LOG_INFO("[ResourceManager] Loaded '{}' into VFS", packet.resourceName);
 
 			for (auto& progress : download_progress_)
 			{
-				if (progress.fileName == packet.relativePath) {
+				if (progress.fileKey == fileKey) {
 					progress.isComplete = true;
 					progress.fileHash = receivedHash;
 					break;
 				}
 			}
-
-			assembling_files_.erase(fileKey);
 
 			bool allComplete = true;
 
@@ -500,9 +521,19 @@ void ResourceManager::OnFileData(const FileDataPacket& packet)
 			}
 		}
 		catch (const std::exception& e) {
-			LOG_ERROR("[ResourceManager] Failed to save file '{}': {}", packet.relativePath, e.what());
+			LOG_ERROR("[ResourceManager] Failed to finalize file '{}': {}", packet.relativePath, e.what());
+			FailDownload(packet.relativePath);
 		}
 	}
+}
+
+void ResourceManager::FailDownload(const std::string& filename)
+{
+	state_ = DownloadState::FAILED;
+	assembling_files_.clear();
+	LOG_ERROR("[ResourceManager] Download failed for '{}'; resource loading stopped", filename);
+	if (download_dialog_)
+		download_dialog_->Fail();
 }
 
 bool ResourceManager::LoadPakIntoVFS(const std::string& resourceName, const std::string& pakPath)
@@ -524,11 +555,18 @@ bool ResourceManager::LoadPakIntoVFS(const std::string& resourceName, const std:
 	LOG_DEBUG("[ResourceManager] Loading PAK with {} files", num_files);
 
 	VirtualFileSystem vfs;
+	bool load_failed = num_files == 0;
 
 	for (mz_uint i = 0; i < num_files; ++i)
 	{
 		mz_zip_archive_file_stat file_stat;
 		if (!mz_zip_reader_file_stat(&zip, i, &file_stat))
+		{
+			LOG_ERROR("[ResourceManager] Failed to read entry {} in PAK '{}'", i, pakPath);
+			load_failed = true;
+			break;
+		}
+		if (file_stat.m_is_directory)
 			continue;
 
 		size_t uncomp_size = 0;
@@ -536,7 +574,8 @@ bool ResourceManager::LoadPakIntoVFS(const std::string& resourceName, const std:
 		if (!p)
 		{
 			LOG_WARN("[ResourceManager] Failed to extract file '{}' from PAK", file_stat.m_filename);
-			continue;
+			load_failed = true;
+			break;
 		}
 
 		std::vector<uint8_t> entry_data(static_cast<uint8_t*>(p), static_cast<uint8_t*>(p) + uncomp_size);
@@ -546,7 +585,8 @@ bool ResourceManager::LoadPakIntoVFS(const std::string& resourceName, const std:
 		if (!DecodeResourceEntry(entry_data, master_key_, decoded))
 		{
 			LOG_WARN("[ResourceManager] Failed to decode file '{}'", file_stat.m_filename);
-			continue;
+			load_failed = true;
+			break;
 		}
 
 		const auto decoded_size = decoded.size();
@@ -555,13 +595,19 @@ bool ResourceManager::LoadPakIntoVFS(const std::string& resourceName, const std:
 	}
 
 	mz_zip_reader_end(&zip);
+	if (load_failed || vfs.empty())
+	{
+		LOG_ERROR("[ResourceManager] Rejected PAK '{}' for resource '{}': extraction/decryption failed or no files found", pakPath, resourceName);
+		return false;
+	}
+	const auto loaded_files = vfs.size();
 
 	{
 		std::lock_guard<std::mutex> lock(vfs_mutex_);
 		loaded_resources_vfs_[resourceName] = std::move(vfs);
 	}
 
-	LOG_INFO("[ResourceManager] Loaded resource '{}' into VFS ({} files)", resourceName, num_files);
+	LOG_INFO("[ResourceManager] Loaded resource '{}' into VFS ({} files)", resourceName, loaded_files);
 	return true;
 }
 

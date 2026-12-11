@@ -33,10 +33,10 @@ DownloadDialog::DownloadDialog(NetworkManager* net, HudManager* hud, Samp* samp,
 
 void DownloadDialog::SetEnabled(bool enabled)
 {
-    enabled_ = enabled;
+    enabled_.store(enabled, std::memory_order_release);
 
     // If UI is disabled while a loader is visible, close it immediately.
-    if (!enabled_ && loader_visible_)
+    if (!enabled && loader_visible_.load(std::memory_order_acquire))
     {
         HideLoader();
     }
@@ -44,7 +44,7 @@ void DownloadDialog::SetEnabled(bool enabled)
 
 void DownloadDialog::EnsureLoaderVisible()
 {
-    if (!enabled_)
+    if (!enabled_.load(std::memory_order_acquire))
         return;
 
     if (!browser_)
@@ -52,7 +52,7 @@ void DownloadDialog::EnsureLoaderVisible()
 
     if (browser_->GetBrowserInstance(kLoaderBrowserId))
     {
-        loader_visible_ = true;
+        loader_visible_.store(true, std::memory_order_release);
         return;
     }
 
@@ -63,7 +63,7 @@ void DownloadDialog::EnsureLoaderVisible()
 
     // Create internal loader page (no focus)
     browser_->CreateBrowser(kLoaderBrowserId, kLoaderUrl, false, false, -1.f, -1.f);
-    loader_visible_ = true;
+    loader_visible_.store(true, std::memory_order_release);
 
     // Push manifest info right away
     JsCall("window.__ompcef && window.__ompcef.manifest(" +
@@ -75,21 +75,26 @@ void DownloadDialog::HideLoader()
     if (!browser_)
         return;
 
+    if (!CefCurrentlyOn(TID_UI))
+    {
+        CefPostTask(TID_UI, base::BindOnce(&DownloadDialog::HideLoader, base::Unretained(this)));
+        return;
+    }
+
     const bool has_loader = (browser_->GetBrowserInstance(kLoaderBrowserId) != nullptr);
     if (has_loader)
         browser_->DestroyBrowser(kLoaderBrowserId);
 
-    if (hud_ && (loader_visible_ || has_loader)) {
+    if (hud_ && (loader_visible_.load(std::memory_order_acquire) || has_loader)) {
         hud_->ToggleComponent(EHudComponent::ALL, true);
-        // hud_->SetClassSelectionVisible(true);
     }
 
-    loader_visible_ = false;
+    loader_visible_.store(false, std::memory_order_release);
 }
 
 void DownloadDialog::JsCall(const std::string& js)
 {
-    if (!enabled_)
+    if (!enabled_.load(std::memory_order_acquire))
         return;
 
     if (!browser_)
@@ -109,7 +114,6 @@ void DownloadDialog::JsCall(const std::string& js)
 
 void DownloadDialog::Start(std::vector<std::pair<std::string, size_t>> files)
 {
-    active_ = true;
     files_ = std::move(files);
     received_by_file_.assign(files_.size(), 0);
 
@@ -117,11 +121,12 @@ void DownloadDialog::Start(std::vector<std::pair<std::string, size_t>> files)
     for (const auto& f : files_)
         total_bytes_ += (uint64_t)f.second;
 
+    last_ui_sent_ms_ = 0;
+    active_.store(true, std::memory_order_release);
+
     ClientEmitEventPacket event;
     event.name = CefEvent::Client::DownloadStart;
     network_->SendPacket(PacketType::ClientEmitEvent, event);
-
-    last_ui_sent_ms_ = 0;
 
     EnsureLoaderVisible();
 
@@ -130,10 +135,10 @@ void DownloadDialog::Start(std::vector<std::pair<std::string, size_t>> files)
 
 void DownloadDialog::Update(uint32_t index, uint64_t received)
 {
-    if (!enabled_)
+    if (!enabled_.load(std::memory_order_acquire))
         return;
 
-    if (!active_)
+    if (!active_.load(std::memory_order_acquire))
         return;
 
     if (index >= received_by_file_.size())
@@ -174,17 +179,14 @@ void DownloadDialog::ShowError(const char* filename, unsigned long status_code, 
 
 void DownloadDialog::Finish()
 {
-    if (!active_)
+    if (!active_.exchange(false, std::memory_order_acq_rel))
         return;
 
-    active_ = false;
-
-    
     ClientEmitEventPacket event;
     event.name = CefEvent::Client::DownloadFinish;
     network_->SendPacket(PacketType::ClientEmitEvent, event);
 
-    if (enabled_)
+    if (enabled_.load(std::memory_order_acquire))
     {
         JsCall("window.__ompcef && window.__ompcef.done();");
 
@@ -197,4 +199,17 @@ void DownloadDialog::Finish()
     }
 
     LOG_INFO("[DownloadDialog] Finished.");
+}
+
+void DownloadDialog::Fail()
+{
+    active_.store(false, std::memory_order_release);
+    HideLoader();
+    LOG_ERROR("[DownloadDialog] Resource download failed; check ResourceManager errors above.");
+}
+
+void DownloadDialog::Reset()
+{
+    active_.store(false, std::memory_order_release);
+    HideLoader();
 }

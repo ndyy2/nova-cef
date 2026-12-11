@@ -22,6 +22,9 @@ public:
     // Restore original textures after draw.
     void RestoreTexture();
 
+    // Drop backup pointers without restoring. Use only when entity/material pointers are no longer valid.
+    void DiscardBackup() { backup_.clear(); }
+
     const std::string& GetTextureName() const { return textureName_; }
     int GetWidth() const { return width_; }
     int GetHeight() const { return height_; }

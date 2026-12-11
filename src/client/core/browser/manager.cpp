@@ -33,7 +33,6 @@ static void ConfigureBrowserSettings(CefBrowserSettings& settings)
     settings.remote_fonts = STATE_ENABLED;
     settings.webgl = STATE_ENABLED;
     settings.tab_to_links = STATE_DISABLED;
-    settings.windowless_frame_rate = 60;
 }
 
 static uint32_t GetCefEventFlags()
@@ -233,6 +232,8 @@ bool BrowserManager::Initialize()
 
     CefMainArgs main_args(GetModuleHandle(nullptr));
     CefRefPtr<DefaultCefApp> app = new DefaultCefApp();
+    if (DefaultCefApp::IsRunningUnderWine())
+        LOG_INFO("[CEF] Wine detected -> using software compositing, SwiftShader WebGL and Wine-safe input/render paths.");
     CefSettings settings;
 
     wchar_t exe_path[MAX_PATH]{};
@@ -287,13 +288,10 @@ bool BrowserManager::Initialize()
     CefString(&settings.locales_dir_path) = cef_locales_dir.wstring();
 
     settings.no_sandbox = true;
-    settings.log_severity = LOGSEVERITY_WARNING;
+    settings.log_severity = LOGSEVERITY_INFO;
     settings.multi_threaded_message_loop = true;
     settings.windowless_rendering_enabled = true;
     settings.persist_session_cookies = true;
-
-    if (DefaultCefApp::IsRunningUnderWine())
-        LOG_INFO("[CEF] Wine environment detected -> enabling Wine stability flags (software OSR compositing).");
 
     int exit_code = CefExecuteProcess(main_args, app.get(), nullptr);
     if (exit_code >= 0)
@@ -561,16 +559,16 @@ void BrowserManager::Shutdown()
         return;
 
     LOG_DEBUG("Shutting down CEF Browser manager...");
+    ReleaseStateBlock();
 
     screen_capture_.StopAll();
     screen_capture_.OnDeviceLost();
-    ReleaseStateBlock();
 
     {
         BrowsersLock lock(browsers_mutex_);
+        pending_.clear();
         player_stats_poll_.clear();
         entityToBrowserId_.clear();
-        has_world_entities_.store(false, std::memory_order_release);
         worldRenderers_.clear();
         browsers_.clear();
         retired_world_renderers_.clear();
@@ -724,6 +722,21 @@ void BrowserManager::CreateBrowserInternal(
         browser_width = std::clamp(browser_width, 1, maxTextureWidth);
         browser_height = std::clamp(browser_height, 1, maxTextureHeight);
         inst->view.Create(browser_width, browser_height);
+
+        if (inst->browser)
+        {
+            CefRefPtr<CefBrowser> browser = inst->browser;
+            CefPostTask(TID_UI, base::BindOnce([](CefRefPtr<CefBrowser> b) {
+                if (b && b->IsValid())
+                {
+                    if (auto host = b->GetHost())
+                    {
+                        host->WasResized();
+                        host->Invalidate(PET_VIEW);
+                    }
+                }
+            }, browser));
+        }
     });
 
     if (focused)
@@ -779,6 +792,21 @@ void BrowserManager::CreateWorldBrowserInternal(
         worldRenderers_[id] = std::make_unique<WorldRenderer>(textureName, (float)browser_width, (float)browser_height);
         inst->view.Initialize(device);
         inst->view.Create(browser_width, browser_height);
+
+        if (inst->browser)
+        {
+            CefRefPtr<CefBrowser> browser = inst->browser;
+            CefPostTask(TID_UI, base::BindOnce([](CefRefPtr<CefBrowser> b) {
+                if (b && b->IsValid())
+                {
+                    if (auto host = b->GetHost())
+                    {
+                        host->WasResized();
+                        host->Invalidate(PET_VIEW);
+                    }
+                }
+            }, browser));
+        }
     });
 
     // Prepare audio stream but keep it muted until attached to a world entity
@@ -843,9 +871,26 @@ void BrowserManager::CreateWorld2DBrowserInternal(
 
         inst->view.Initialize(device);
 
-        int bw =std::clamp((int)width, 1, 1024);
-        int bh = std::clamp((int)height, 1, 1024);
+        int bw = (width > 0.f) ? static_cast<int>(width) : 512;
+        int bh = (height > 0.f) ? static_cast<int>(height) : 256;
+        bw = std::clamp(bw, 1, 2048);
+        bh = std::clamp(bh, 1, 2048);
         inst->view.Create(bw, bh);
+
+        if (inst->browser)
+        {
+            CefRefPtr<CefBrowser> browser = inst->browser;
+            CefPostTask(TID_UI, base::BindOnce([](CefRefPtr<CefBrowser> b) {
+                if (b && b->IsValid())
+                {
+                    if (auto host = b->GetHost())
+                    {
+                        host->WasResized();
+                        host->Invalidate(PET_VIEW);
+                    }
+                }
+            }, browser));
+        }
     });
 
     LaunchBrowserLocked(id, url);
@@ -875,9 +920,10 @@ void BrowserManager::LaunchBrowserLocked(int id, const std::string& url)
 
     LOG_ERROR("[CEF] CefBrowserHost::CreateBrowser failed for browser ID {}.", id);
 
-    int expected_focus = id;
-    focusedBrowserId_.compare_exchange_strong(expected_focus, -1, std::memory_order_acq_rel);
+    if (focusedBrowserId_ == id)
+        focusedBrowserId_ = -1;
 
+    pending_.erase(id);
     RetireBrowserLocked(id);
     ReportBrowserCreateFailure(id, BrowserCreateStatus::Error_Generic, "Browser creation failed");
 }
@@ -890,6 +936,7 @@ void BrowserManager::SetWorld2DBrowserPos(int id, float worldX, float worldY, fl
         return;
     }
 
+    BrowsersLock lock(browsers_mutex_);
     auto* instance = GetBrowserInstance(id);
     if (!instance)
     {
@@ -984,6 +1031,7 @@ void BrowserManager::DestroyBrowser(int id)
     BrowsersLock lock(browsers_mutex_);
 
     player_stats_poll_.erase(id);
+    pending_.erase(id);
     CancelDrag(id);
 
     auto it = browsers_.find(id);
@@ -992,7 +1040,7 @@ void BrowserManager::DestroyBrowser(int id)
 
     auto& instance = it->second;
 
-    if (focusedBrowserId_.load(std::memory_order_acquire) == id)
+    if (focusedBrowserId_ == id)
         FocusBrowser(id, false);
 
     if (instance->browser && instance->browser->GetHost())
@@ -1009,9 +1057,17 @@ void BrowserManager::DestroyBrowser(int id)
 
     for (auto eit = entityToBrowserId_.begin(); eit != entityToBrowserId_.end();)
     {
-        if (eit->second == id)
+        if (eit->second.first == id)
         {
-            OnAfterEntityRender(eit->first);
+            CEntity* entity = eit->first;
+            const int objectId = eit->second.second;
+            if (GetEntityFromObjectId(objectId) == entity)
+                OnAfterEntityRender(entity);
+            else if (instance->mode == RenderMode::WorldObject3D)
+            {
+                if (auto wrIt = worldRenderers_.find(id); wrIt != worldRenderers_.end() && wrIt->second)
+                    wrIt->second->DiscardBackup();
+            }
             eit = entityToBrowserId_.erase(eit);
         }
         else
@@ -1019,7 +1075,6 @@ void BrowserManager::DestroyBrowser(int id)
             ++eit;
         }
     }
-    has_world_entities_.store(!entityToBrowserId_.empty(), std::memory_order_release);
 
     if (instance->browser && instance->browser->GetHost())
     {
@@ -1212,8 +1267,25 @@ void BrowserManager::AttachBrowserToObject(int browserId, int objectId)
     CEntity* nativeEntity = GetEntityFromObjectId(objectId);
     if (nativeEntity)
     {
-        entityToBrowserId_[nativeEntity] = browserId;
-        has_world_entities_.store(true, std::memory_order_release);
+        for (auto it = entityToBrowserId_.begin(); it != entityToBrowserId_.end(); ++it)
+        {
+            if (it->first != nativeEntity && it->second.first == browserId)
+            {
+                OnAfterEntityRender(it->first);
+                entityToBrowserId_.erase(it);
+                break;
+            }
+        }
+
+        if (auto existing = entityToBrowserId_.find(nativeEntity); existing != entityToBrowserId_.end() && existing->second.first != browserId)
+        {
+            if (GetEntityFromObjectId(existing->second.second) == nativeEntity)
+                OnAfterEntityRender(nativeEntity);
+            else if (auto wrIt = worldRenderers_.find(existing->second.first); wrIt != worldRenderers_.end() && wrIt->second)
+                wrIt->second->DiscardBackup();
+        }
+
+        entityToBrowserId_[nativeEntity] = {browserId, objectId};
         audio_.SetStreamMuted(browserId, false); // unmute when attached
 
         LOG_DEBUG("[CEF] Browser {} attached to object {} (Entity: {})", browserId, objectId, (const void*)nativeEntity);
@@ -1232,22 +1304,34 @@ void BrowserManager::DetachBrowserFromObject(int browserId, int objectId)
     if (nativeEntity)
     {
         auto it = entityToBrowserId_.find(nativeEntity);
-        if (it != entityToBrowserId_.end() && it->second == browserId)
+        if (it != entityToBrowserId_.end() && it->second.first == browserId)
         {
             OnAfterEntityRender(nativeEntity); // ensure texture restored
             entityToBrowserId_.erase(it);
-            has_world_entities_.store(!entityToBrowserId_.empty(), std::memory_order_release);
             audio_.SetStreamMuted(browserId, true); // mute when detached
             LOG_DEBUG("[CEF] Browser {} detached from object {} (Entity: {})",
                       browserId,
                       objectId,
                       (const void*)nativeEntity);
         }
+        return;
     }
-    else
+
+    // Entity already gone (streamed out/destroyed): remove stale mapping.
+    for (auto it = entityToBrowserId_.begin(); it != entityToBrowserId_.end(); ++it)
     {
-        LOG_WARN("[CEF] DetachBrowserFromObject: Could not find entity for object ID {}.", objectId);
+        if (it->second.first == browserId && it->second.second == objectId)
+        {
+            if (auto wrIt = worldRenderers_.find(browserId); wrIt != worldRenderers_.end() && wrIt->second)
+                wrIt->second->DiscardBackup();
+            entityToBrowserId_.erase(it);
+            audio_.SetStreamMuted(browserId, true);
+            LOG_DEBUG("[CEF] Browser {} detached from stale object {} mapping.", browserId, objectId);
+            return;
+        }
     }
+
+    LOG_WARN("[CEF] DetachBrowserFromObject: Could not find entity for object ID {}.", objectId);
 }
 
 CEntity* BrowserManager::GetEntityFromObjectId(int objectId)
@@ -1288,6 +1372,7 @@ void BrowserManager::OnBrowserClosed(int id)
 
     BrowsersLock lock(browsers_mutex_);
     player_stats_poll_.erase(id);
+    pending_.erase(id);
     RetireBrowserLocked(id);
 }
 
@@ -1384,8 +1469,15 @@ void BrowserManager::DispatchScreenFrameOnUi(std::shared_ptr<CapturedScreenFrame
     complete();
 }
 
-void BrowserManager::ClearPendingPaint(PendingPaint& pending_paint)
+void BrowserManager::ClearPendingPaint(int id)
 {
+    BrowsersLock browsers_lock(browsers_mutex_);
+
+    auto it = pending_.find(id);
+    if (it == pending_.end())
+        return;
+
+    auto& pending_paint = it->second;
     std::lock_guard<std::mutex> lock(pending_paint.mutex);
     pending_paint.pixels.clear();
     pending_paint.dirty_rects.clear();
@@ -1393,27 +1485,6 @@ void BrowserManager::ClearPendingPaint(PendingPaint& pending_paint)
     pending_paint.height = 0;
     pending_paint.ready = false;
     pending_paint.tick = 0;
-}
-
-void BrowserManager::ClearPendingPaint(int id)
-{
-    BrowsersLock browsers_lock(browsers_mutex_);
-
-    auto* instance = GetBrowserInstance(id);
-    if (!instance)
-        return;
-
-    ClearPendingPaint(instance->pending_paint);
-}
-
-void BrowserManager::ReleaseStateBlock()
-{
-    if (game_state_block_)
-    {
-        game_state_block_->Release();
-        game_state_block_ = nullptr;
-    }
-    state_block_device_ = nullptr;
 }
 
 void BrowserManager::RestoreBrowserTextures()
@@ -1425,7 +1496,11 @@ void BrowserManager::RestoreBrowserTextures()
         if (!instance || !instance->visible)
             continue;
 
-        auto& pending_paint = instance->pending_paint;
+        auto it = pending_.find(id);
+        if (it == pending_.end())
+            continue;
+
+        auto& pending_paint = it->second;
         std::lock_guard<std::mutex> lock(pending_paint.mutex);
 
         if (pending_paint.pixels.empty() || pending_paint.width <= 0 || pending_paint.height <= 0)
@@ -1498,11 +1573,11 @@ void BrowserManager::OnPaint(int id, const void* buffer, int width, int height, 
 
     if (!instance->visible)
     {
-        ClearPendingPaint(instance->pending_paint);
+        ClearPendingPaint(id);
         return;
     }
 
-    auto& pending_paint = instance->pending_paint;
+    auto& pending_paint = pending_[id];
     {
         std::lock_guard<std::mutex> lock(pending_paint.mutex);
         const size_t buffer_size = static_cast<size_t>(width) * static_cast<size_t>(height) * 4;
@@ -1561,26 +1636,34 @@ void BrowserManager::OnPaint(int id, const void* buffer, int width, int height, 
 
 void BrowserManager::SendExternalBeginFrames()
 {
-    // Pace external begin frames to ~60Hz so high GTA framerates (150-300+ FPS)
-    // do not flood the CEF UI thread and Chromium compositor.
-    const uint64_t now = ::GetTickCount64();
-    const uint64_t last = last_begin_frame_ms_.load(std::memory_order_relaxed);
-    if (now - last < 16ULL)
-        return;
-
     if (!CefCurrentlyOn(TID_UI))
     {
+        // Off-screen CEF paints on every begin frame. Under Wine that is SwiftShader on the
+        // CPU plus a D3D9 texture upload, so cap it to leave GPU/CPU budget for the game.
+        // GTA_CEF_FPS=0 uncaps; the UI stays available either way.
+        static const int cef_fps_cap = []() {
+            const char* value = std::getenv("GTA_CEF_FPS");
+            const int fps = value && *value ? std::atoi(value) : 30;
+            return fps > 0 ? std::clamp(fps, 10, 120) : 0;
+        }();
+
+        if (cef_fps_cap > 0)
+        {
+            const auto now = ::GetTickCount64();
+            if (now < next_begin_frame_ms_)
+                return;
+            next_begin_frame_ms_ = now + 1000ULL / cef_fps_cap;
+        }
+
         bool expected = false;
         if (!begin_frame_task_pending_.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
             return;
 
-        last_begin_frame_ms_.store(now, std::memory_order_relaxed);
         if (!CefPostTask(TID_UI, base::BindOnce(&BrowserManager::DispatchExternalBeginFramesOnUi, base::Unretained(this))))
             begin_frame_task_pending_.store(false, std::memory_order_release);
         return;
     }
 
-    last_begin_frame_ms_.store(now, std::memory_order_relaxed);
     DispatchExternalBeginFramesOnUi();
 }
 
@@ -1612,67 +1695,25 @@ bool BrowserManager::RenderAll()
     if (ShouldSkipBrowserRendering())
         return false;
 
+    BrowsersLock browsers_lock(browsers_mutex_);
+
     UpdateAudioSpatialization();
     SendExternalBeginFrames();
 
-    struct RenderSnapshot
+    for (auto& [id, inst] : browsers_)
     {
-        BrowserInstance* browser;
-        WorldRenderer* world_renderer;
-        int layer;
-        bool visible;
-        bool closing;
-    };
-
-    // Snapshot active browser pointers under browsers_mutex_, then release the lock
-    // before performing D3D9 texture locks/uploads and draw calls so OnPaint() and
-    // WndProc input on other threads are never blocked by rendering.
-    // All BrowserInstance / WorldRenderer lifetimes are owned until the next
-    // ReleaseRetiredResources() call on this same game thread.
-    std::vector<RenderSnapshot> snapshot;
-    {
-        BrowsersLock browsers_lock(browsers_mutex_);
-        if (browsers_.empty())
-            return false;
-
-        snapshot.reserve(browsers_.size());
-        for (auto& [id, inst] : browsers_)
-        {
-            if (!inst)
-                continue;
-
-            WorldRenderer* wr = nullptr;
-            if (inst->mode == RenderMode::WorldObject3D)
-            {
-                if (auto it = worldRenderers_.find(id); it != worldRenderers_.end())
-                    wr = it->second.get();
-            }
-
-            snapshot.push_back(RenderSnapshot{
-                inst.get(),
-                wr,
-                inst->layer.load(std::memory_order_relaxed),
-                inst->visible,
-                inst->closing
-            });
-        }
-    }
-
-    std::vector<RenderSnapshot> render_order;
-    render_order.reserve(snapshot.size());
-
-    for (const auto& entry : snapshot)
-    {
-        auto* inst = entry.browser;
+        if (!inst)
+            continue;
 
         if (inst->clear_texture.exchange(false, std::memory_order_acq_rel))
         {
-            ClearPendingPaint(inst->pending_paint);
+            ClearPendingPaint(id);
 
             if (inst->mode == RenderMode::WorldObject3D)
             {
-                if (entry.world_renderer)
-                    entry.world_renderer->Clear();
+                auto world_renderer = worldRenderers_.find(id);
+                if (world_renderer != worldRenderers_.end() && world_renderer->second)
+                    world_renderer->second->Clear();
             }
             else
             {
@@ -1680,58 +1721,72 @@ bool BrowserManager::RenderAll()
             }
         }
 
-        if (!entry.visible)
+        if (!inst->visible)
         {
-            ClearPendingPaint(inst->pending_paint);
+            ClearPendingPaint(id);
             continue;
         }
 
+        auto it = pending_.find(id);
+        if (it == pending_.end())
+            continue;
+
+        auto& pending_paint = it->second;
+        std::lock_guard<std::mutex> lock(pending_paint.mutex);
+
+        if (!pending_paint.ready || pending_paint.pixels.empty())
+            continue;
+
+        if (pending_paint.width <= 0 || pending_paint.height <= 0)
         {
-            auto& pending_paint = inst->pending_paint;
-            std::lock_guard<std::mutex> lock(pending_paint.mutex);
-
-            if (pending_paint.ready && !pending_paint.pixels.empty())
-            {
-                if (pending_paint.width > 0 && pending_paint.height > 0)
-                {
-                    if (inst->mode == RenderMode::WorldObject3D)
-                    {
-                        if (entry.world_renderer)
-                        {
-                            entry.world_renderer->OnPaint(
-                                pending_paint.pixels.data(),
-                                pending_paint.width,
-                                pending_paint.height
-                            );
-                        }
-                    }
-                    else
-                    {
-                        const cef_rect_t* dirty_rects = pending_paint.dirty_rects.empty() ? nullptr : pending_paint.dirty_rects.data();
-                        const size_t dirty_rect_count = pending_paint.dirty_rects.size();
-                        inst->view.UpdateTexture(
-                            pending_paint.pixels.data(),
-                            pending_paint.width,
-                            pending_paint.height,
-                            dirty_rects,
-                            dirty_rect_count);
-                    }
-                }
-
-                pending_paint.ready = false;
-                pending_paint.dirty_rects.clear();
-            }
+            pending_paint.ready = false;
+            continue;
         }
 
-        if (!entry.closing && inst->mode != RenderMode::WorldObject3D)
-            render_order.push_back(entry);
+        cef_rect_t rect{ 0, 0, pending_paint.width, pending_paint.height };
+        const cef_rect_t* dirty_rects = pending_paint.dirty_rects.empty() ? &rect : pending_paint.dirty_rects.data();
+        const size_t dirty_rect_count = pending_paint.dirty_rects.empty() ? 1 : pending_paint.dirty_rects.size();
+
+        if (inst->mode == RenderMode::WorldObject3D)
+        {
+            auto world_renderer = worldRenderers_.find(id);
+            if (world_renderer != worldRenderers_.end() && world_renderer->second)
+            {
+                world_renderer->second->OnPaint(
+                    pending_paint.pixels.data(),
+                    pending_paint.width,
+                    pending_paint.height
+                );
+            }
+        }
+        else
+        {
+            inst->view.UpdateTexture(pending_paint.pixels.data(), pending_paint.width, pending_paint.height, dirty_rects, dirty_rect_count);
+        }
+
+        pending_paint.ready = false;
+        pending_paint.dirty_rects.clear();
+    }
+
+    struct RenderEntry
+    {
+        BrowserInstance* browser;
+        int layer;
+    };
+    std::vector<RenderEntry> render_order;
+    render_order.reserve(browsers_.size());
+    for (auto& [id, browser] : browsers_)
+    {
+        if (browser && browser->visible && !browser->closing && browser->mode != RenderMode::WorldObject3D)
+            render_order.push_back({browser.get(), browser->layer.load(std::memory_order_relaxed)});
     }
 
     if (render_order.empty())
         return false;
 
+    // Snapshot layers before sorting so concurrent updates cannot change the comparator.
     // Equal layers use browser IDs, making draw order independent of unordered_map layout.
-    std::sort(render_order.begin(), render_order.end(), [](const RenderSnapshot& a, const RenderSnapshot& b) {
+    std::sort(render_order.begin(), render_order.end(), [](const RenderEntry& a, const RenderEntry& b) {
         return a.layer != b.layer ? a.layer < b.layer : a.browser->id < b.browser->id;
     });
 
@@ -1740,8 +1795,10 @@ bool BrowserManager::RenderAll()
     if (!device || FAILED(device->BeginScene()))
         return false;
 
-    // Reuse a cached state block across frames to avoid per-frame D3DSBT_ALL allocation
-    // overhead (especially expensive on Wine/DXVK and D3D9 drivers).
+    // Save the game's state once for all browser draws, including stream 0
+    // which DrawPrimitiveUP clears.
+    // Cache the state block across frames: creating a D3DSBT_ALL block every frame is very
+    // expensive on Wine/DXVK. It is released on device loss and shutdown.
     if (state_block_device_ != device)
         ReleaseStateBlock();
 
@@ -1749,19 +1806,19 @@ bool BrowserManager::RenderAll()
     {
         if (FAILED(device->CreateStateBlock(D3DSBT_ALL, &game_state_block_)) || !game_state_block_)
         {
+            game_state_block_ = nullptr;
             device->EndScene();
             return false;
         }
         state_block_device_ = device;
     }
 
-    if (FAILED(game_state_block_->Capture()))
+    IDirect3DStateBlock9* game_state = game_state_block_;
+    if (FAILED(game_state->Capture()))
     {
         device->EndScene();
         return false;
     }
-
-    ViewTexture::BeginDrawPass(device);
 
     bool any_visible = false;
     for (const auto& entry : render_order)
@@ -1786,11 +1843,14 @@ bool BrowserManager::RenderAll()
                 browser->world2d.z + browser->world2d.offsetZ
             };
 
+            if (!std::isfinite(worldPos.x) || !std::isfinite(worldPos.y) || !std::isfinite(worldPos.z))
+                continue;
+
             RwV3d out{};
             float w = 0.f, h = 0.f;
 
             const bool ok = CSprite::CalcScreenCoors(worldPos, &out, &w, &h, true, true);
-            if (!ok || out.z <= 0.0f)
+            if (!ok || !std::isfinite(out.x) || !std::isfinite(out.y) || !std::isfinite(out.z) || out.z <= 0.0f)
                 continue;
 
             const auto r = browser->view.rect();
@@ -1800,6 +1860,13 @@ bool BrowserManager::RenderAll()
             const int x = static_cast<int>(out.x - static_cast<float>(viewW) * browser->world2d.pivotX);
             const int y = static_cast<int>(out.y - static_cast<float>(viewH) * browser->world2d.pivotY);
 
+            float screenW = 0.f, screenH = 0.f;
+            if (RenderManager::Instance().GetScreenSize(screenW, screenH))
+            {
+                if (x + viewW <= 0 || y + viewH <= 0 || x >= static_cast<int>(screenW) || y >= static_cast<int>(screenH))
+                    continue;
+            }
+
             browser->view.SetPosition(x, y);
             browser->view.Draw();
             any_visible = true;
@@ -1807,15 +1874,25 @@ bool BrowserManager::RenderAll()
         }
     }
 
-    game_state_block_->Apply();
+    game_state->Apply();
     device->EndScene();
 
     return any_visible;
 }
 
+void BrowserManager::ReleaseStateBlock()
+{
+    if (game_state_block_)
+    {
+        game_state_block_->Release();
+        game_state_block_ = nullptr;
+    }
+    state_block_device_ = nullptr;
+}
+
 void BrowserManager::OnBeforeEntityRender(CEntity* entity)
 {
-    if (!has_world_entities_.load(std::memory_order_acquire) || ShouldSkipBrowserRendering())
+    if (ShouldSkipBrowserRendering())
         return;
 
     BrowsersLock browsers_lock(browsers_mutex_);
@@ -1827,7 +1904,10 @@ void BrowserManager::OnBeforeEntityRender(CEntity* entity)
     if (it == entityToBrowserId_.end())
         return;
 
-    const int browserId = it->second;
+    const int browserId = it->second.first;
+    const int objectId = it->second.second;
+    if (GetEntityFromObjectId(objectId) != entity)
+        return;
 
     auto* browser = GetBrowserInstance(browserId);
     if (!browser || !browser->visible)
@@ -1842,9 +1922,6 @@ void BrowserManager::OnBeforeEntityRender(CEntity* entity)
 
 void BrowserManager::OnAfterEntityRender(CEntity* entity)
 {
-    if (!has_world_entities_.load(std::memory_order_acquire))
-        return;
-
     BrowsersLock browsers_lock(browsers_mutex_);
 
     if (entityToBrowserId_.empty())
@@ -1853,7 +1930,10 @@ void BrowserManager::OnAfterEntityRender(CEntity* entity)
     auto it = entityToBrowserId_.find(entity);
     if (it == entityToBrowserId_.end())
         return;
-    int browserId = it->second;
+    int browserId = it->second.first;
+    int objectId = it->second.second;
+    if (GetEntityFromObjectId(objectId) != entity)
+        return;
     auto wrIt = worldRenderers_.find(browserId);
     if (wrIt != worldRenderers_.end() && wrIt->second)
     {
@@ -1962,15 +2042,11 @@ void BrowserManager::FocusBrowser(int browserId, bool focus)
 
 BrowserInstance* BrowserManager::GetFocusedBrowser()
 {
-    const int id = focusedBrowserId_.load(std::memory_order_acquire);
-    return id == -1 ? nullptr : GetBrowserInstance(id);
+    return focusedBrowserId_ == -1 ? nullptr : GetBrowserInstance(focusedBrowserId_);
 }
 
 void BrowserManager::UpdateAudioSpatialization()
 {
-    if (!has_world_entities_.load(std::memory_order_acquire))
-        return;
-
     // Update listener from player camera
     if (CPlayerPed* player = FindPlayerPed(-1))
     {
@@ -1985,13 +2061,28 @@ void BrowserManager::UpdateAudioSpatialization()
 
     // Update 3D positions for world browsers bound to entities
     BrowsersLock browsers_lock(browsers_mutex_);
-    for (const auto& [entity, browserId] : entityToBrowserId_)
+    for (auto it = entityToBrowserId_.begin(); it != entityToBrowserId_.end();)
     {
+        CEntity* entity = it->first;
+        const int browserId = it->second.first;
+        const int objectId = it->second.second;
+        CEntity* currentEntity = GetEntityFromObjectId(objectId);
+        if (currentEntity != entity)
+        {
+            // shortcut: entity pointer was recycled/invalid for this object id, when to upgrade: hook object destroy/stream-out.
+            auto wrIt = worldRenderers_.find(browserId);
+            if (wrIt != worldRenderers_.end() && wrIt->second)
+                wrIt->second->DiscardBackup();
+            it = entityToBrowserId_.erase(it);
+            continue;
+        }
+
         if (entity && entity->m_matrix)
         {
             const auto& pos = entity->m_matrix->pos;
             audio_.UpdateSourcePosition(browserId, pos.x, pos.y, pos.z);
         }
+        ++it;
     }
 }
 
@@ -2012,28 +2103,10 @@ void BrowserManager::EnableKey(int key, bool enabled)
     LOG_INFO("[CEF] Key {} {}", key, enabled ? "enabled" : "disabled");
 }
 
-void BrowserManager::RestoreFocusedBrowserOnUi()
-{
-    if (!CefCurrentlyOn(TID_UI))
-    {
-        CefPostTask(TID_UI, base::BindOnce(&BrowserManager::RestoreFocusedBrowserOnUi, base::Unretained(this)));
-        return;
-    }
-
-    BrowsersLock browsers_lock(browsers_mutex_);
-    auto* focused = GetFocusedBrowser();
-    if (!focused || !focused->browser || !focused->browser->IsValid())
-        return;
-
-    if (auto host = focused->browser->GetHost())
-        host->SetFocus(true);
-}
-
 void BrowserManager::OnGameFocusGained()
 {
     RestoreBrowserTextures();
     RequestVisibleBrowsersRepaint();
-    RestoreFocusedBrowserOnUi();
 }
 
 void BrowserManager::OnGameFocusLost()
@@ -2092,12 +2165,11 @@ bool BrowserManager::ShouldSkipBrowserRendering() const
 
 bool BrowserManager::IsFocusedTextInputActive() const
 {
-    const int focused_id = focusedBrowserId_.load(std::memory_order_acquire);
-    if (!focus_ || focused_id < 0)
+    if (!focus_ || focusedBrowserId_ < 0)
         return false;
 
     BrowsersLock browsers_lock(browsers_mutex_);
-    const auto browser = browsers_.find(focused_id);
+    const auto browser = browsers_.find(focusedBrowserId_);
     return browser != browsers_.end()
         && browser->second
         && focus_->IsTextInputFocused(browser->second->id);
@@ -2219,8 +2291,8 @@ void BrowserManager::OnDeviceLost()
     // Stop CEF rendering during device reset
     // This prevents CEF from trying to update textures while they're invalid
     isCefUpdatesPaused_ = true;
-    screen_capture_.OnDeviceLost();
     ReleaseStateBlock();
+    screen_capture_.OnDeviceLost();
 
     // Called from the Reset hook on the game thread.
     ReleaseRetiredResources();
@@ -2495,21 +2567,11 @@ LRESULT BrowserManager::OnWndProcMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
         CancelDrag();
     }
 
-    int focused_id = -1;
-    CefRefPtr<CefBrowser> focused_browser;
-    cef_rect_t view_rect{ 0, 0, 0, 0 };
-    {
-        BrowsersLock browsers_lock(browsers_mutex_);
-        auto* focused_inst = GetFocusedBrowser();
-        if (!focused_inst || !focused_inst->browser)
-            return false;
+    auto* focused_inst = GetFocusedBrowser();
+    if (!focused_inst || !focused_inst->browser)
+        return false;
 
-        focused_id = focused_inst->id;
-        focused_browser = focused_inst->browser;
-        view_rect = focused_inst->view.rect();
-    }
-
-    auto host = focused_browser->GetHost();
+    auto host = focused_inst->browser->GetHost();
     if (!host)
         return false;
 
@@ -2531,17 +2593,36 @@ LRESULT BrowserManager::OnWndProcMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
             if (msg == WM_MOUSEWHEEL)
                 ScreenToClient(hwnd, &point);
 
-            // Scale mouse coordinates if the window client rect differs from the CEF view size
-            // (common in Wine virtual desktop, windowed/borderless modes, or DPI scaling).
-            RECT client_rect{};
-            if (view_rect.width > 0 && view_rect.height > 0 && ::GetClientRect(hwnd, &client_rect))
+            // Wine virtual desktop / windowed / DPI scaling: the window client size can differ
+            // from the browser view size, so map coordinates into view space.
             {
-                const int client_w = client_rect.right - client_rect.left;
-                const int client_h = client_rect.bottom - client_rect.top;
-                if (client_w > 0 && client_h > 0 && (client_w != view_rect.width || client_h != view_rect.height))
+                const auto view_rect = focused_inst->view.rect();
+                RECT client_rect{};
+                if (focused_inst->mode == RenderMode::World2D)
                 {
-                    point.x = static_cast<LONG>((static_cast<int64_t>(point.x) * view_rect.width) / client_w);
-                    point.y = static_cast<LONG>((static_cast<int64_t>(point.y) * view_rect.height) / client_h);
+                    float screen_w = 0.f, screen_h = 0.f;
+                    if (RenderManager::Instance().GetScreenSize(screen_w, screen_h) && ::GetClientRect(hwnd, &client_rect))
+                    {
+                        const int client_w = client_rect.right - client_rect.left;
+                        const int client_h = client_rect.bottom - client_rect.top;
+                        if (client_w > 0 && client_h > 0 && (client_w != static_cast<int>(screen_w) || client_h != static_cast<int>(screen_h)))
+                        {
+                            point.x = static_cast<LONG>((static_cast<int64_t>(point.x) * static_cast<int>(screen_w)) / client_w);
+                            point.y = static_cast<LONG>((static_cast<int64_t>(point.y) * static_cast<int>(screen_h)) / client_h);
+                        }
+                    }
+                    point.x -= focused_inst->view.GetPosX();
+                    point.y -= focused_inst->view.GetPosY();
+                }
+                else if (view_rect.width > 0 && view_rect.height > 0 && ::GetClientRect(hwnd, &client_rect))
+                {
+                    const int client_w = client_rect.right - client_rect.left;
+                    const int client_h = client_rect.bottom - client_rect.top;
+                    if (client_w > 0 && client_h > 0 && (client_w != view_rect.width || client_h != view_rect.height))
+                    {
+                        point.x = static_cast<LONG>((static_cast<int64_t>(point.x) * view_rect.width) / client_w);
+                        point.y = static_cast<LONG>((static_cast<int64_t>(point.y) * view_rect.height) / client_h);
+                    }
                 }
             }
 
@@ -2560,7 +2641,7 @@ LRESULT BrowserManager::OnWndProcMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
             }
             else if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK)
             {
-                const int clickCount = BeginMouseClick(left_click_, focused_id, evt.x, evt.y, msg == WM_LBUTTONDBLCLK);
+                const int clickCount = BeginMouseClick(left_click_, focused_inst->id, evt.x, evt.y, msg == WM_LBUTTONDBLCLK);
                 host->SendMouseClickEvent(evt, MBT_LEFT, false, clickCount);
                 SetCapture(hwnd);
             }
@@ -2573,14 +2654,14 @@ LRESULT BrowserManager::OnWndProcMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
             }
             else if (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONDBLCLK)
             {
-                const int clickCount = BeginMouseClick(right_click_, focused_id, evt.x, evt.y, msg == WM_RBUTTONDBLCLK);
+                const int clickCount = BeginMouseClick(right_click_, focused_inst->id, evt.x, evt.y, msg == WM_RBUTTONDBLCLK);
                 host->SendMouseClickEvent(evt, MBT_RIGHT, false, clickCount);
             }
             else if (msg == WM_RBUTTONUP)
                 host->SendMouseClickEvent(evt, MBT_RIGHT, true, right_click_.activeCount);
             else if (msg == WM_MBUTTONDOWN || msg == WM_MBUTTONDBLCLK)
             {
-                const int clickCount = BeginMouseClick(middle_click_, focused_id, evt.x, evt.y, msg == WM_MBUTTONDBLCLK);
+                const int clickCount = BeginMouseClick(middle_click_, focused_inst->id, evt.x, evt.y, msg == WM_MBUTTONDBLCLK);
                 host->SendMouseClickEvent(evt, MBT_MIDDLE, false, clickCount);
             }
             else if (msg == WM_MBUTTONUP)
@@ -2594,7 +2675,7 @@ LRESULT BrowserManager::OnWndProcMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
         case WM_KEYUP:
         case WM_CHAR:
         {
-            const bool textInputFocused = (focus_ != nullptr) && focus_->IsTextInputFocused(focused_id);
+            const bool textInputFocused = (focus_ != nullptr) && focus_->IsTextInputFocused(focused_inst->id);
             if (!textInputFocused)
             {
                 // T chat, TAB scoreboard, etc..

@@ -17,7 +17,7 @@ WorldRenderer::WorldRenderer(const std::string& textureName, float width, float 
         return;
     }
 
-    viewTexture_ = std::make_unique<ViewTexture>(device, width_, height_, true);
+    viewTexture_ = std::make_unique<ViewTexture>(device, width_, height_);
     rwReplacement_ = viewTexture_->GetRwTexture();
 }
 
@@ -27,6 +27,7 @@ void WorldRenderer::OnPaint(const void* buffer, int width, int height)
         return;
 
     viewTexture_->Update(buffer, width, height);
+    rwReplacement_ = viewTexture_->GetRwTexture();
 }
 
 void WorldRenderer::Clear()
@@ -37,7 +38,7 @@ void WorldRenderer::Clear()
 
 void WorldRenderer::ReplaceTexturesInAtomic(RpAtomic* atomic)
 {
-    if (!atomic || !atomic->geometry) 
+    if (!atomic || !atomic->geometry || !atomic->geometry->matList.materials) 
         return;
 
     for (int i = 0; i < atomic->geometry->matList.numMaterials; ++i) 
@@ -98,5 +99,8 @@ void WorldRenderer::OnDeviceReset(LPDIRECT3DDEVICE9 device)
     LOG_DEBUG("[WorldRenderer] OnDeviceReset for texture '{}'", textureName_);
 
     if (viewTexture_)
+    {
         viewTexture_->OnDeviceReset(device);
+        rwReplacement_ = viewTexture_->GetRwTexture();
+    }
 }

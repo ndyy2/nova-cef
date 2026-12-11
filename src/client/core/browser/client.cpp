@@ -126,23 +126,19 @@ bool BrowserClient::OnBeforePopup(CefRefPtr<CefBrowser> browser,
     return true;
 }
 
-static void InjectFocusTrackingScript(CefRefPtr<CefFrame> frame)
+void BrowserClient::OnAfterCreated(CefRefPtr<CefBrowser> browser)
 {
-    if (!frame || !frame->IsValid())
-        return;
+    CEF_REQUIRE_UI_THREAD();
+    manager_.OnBrowserCreated(browserId_, browser);
 
+    // Inject focus tracking script
     const char* control_chat_js_script = R"JS(
         (function() {
-            if (window.__ompCefFocusHooked) return;
-            window.__ompCefFocusHooked = true;
             let isFocused = false;
             const checkFocus = (target) => {
-                const isInput = Boolean(target && (
-                    target.tagName === 'INPUT' ||
-                    target.tagName === 'TEXTAREA' ||
-                    target.tagName === 'SELECT' ||
-                    target.isContentEditable
-                ));
+                const isInput = target.tagName === 'INPUT' || 
+                                target.tagName === 'TEXTAREA' || 
+                                target.isContentEditable;
                 if (isInput !== isFocused) {
                     isFocused = isInput;
                     if (window.cef && window.cef.emit) {
@@ -151,32 +147,19 @@ static void InjectFocusTrackingScript(CefRefPtr<CefFrame> frame)
                 }
             };
             document.addEventListener('focusin', (e) => checkFocus(e.target), true);
-            document.addEventListener('focusout', () => {
-                setTimeout(() => checkFocus(document.activeElement), 0);
+            document.addEventListener('focusout', (e) => {
+                if (isFocused) {
+                    isFocused = false;
+                    if (window.cef && window.cef.emit) {
+                        window.cef.emit('omp:cef:internal:inputFocusChanged', false);
+                    }
+                }
             }, true);
             document.addEventListener('mousedown', (e) => checkFocus(e.target), true);
         })();
     )JS";
 
-    frame->ExecuteJavaScript(control_chat_js_script, frame->GetURL(), 0);
-}
-
-void BrowserClient::OnAfterCreated(CefRefPtr<CefBrowser> browser)
-{
-    CEF_REQUIRE_UI_THREAD();
-    manager_.OnBrowserCreated(browserId_, browser);
-    InjectFocusTrackingScript(browser->GetMainFrame());
-}
-
-void BrowserClient::OnLoadEnd(CefRefPtr<CefBrowser> /*browser*/,
-                              CefRefPtr<CefFrame> frame,
-                              int /*httpStatusCode*/)
-{
-    CEF_REQUIRE_UI_THREAD();
-    if (frame && frame->IsMain())
-    {
-        InjectFocusTrackingScript(frame);
-    }
+    browser->GetMainFrame()->ExecuteJavaScript(control_chat_js_script, browser->GetMainFrame()->GetURL(), 0);
 }
 
 void BrowserClient::GetViewRect(CefRefPtr<CefBrowser> /*browser*/, CefRect& rect)
@@ -290,14 +273,12 @@ bool BrowserClient::OnProcessMessageReceived(CefRefPtr<CefBrowser> /*browser*/,
             CefValueType type = args->GetType(i);
             if (type == VTYPE_BOOL)
                 event_packet.args.emplace_back(args->GetBool(i));
-            else if (type == VTYPE_INT)
+            else if (type == VTYPE_INT)   
                 event_packet.args.emplace_back(args->GetInt(i));
             else if (type == VTYPE_DOUBLE)
                 event_packet.args.emplace_back(static_cast<float>(args->GetDouble(i)));
             else if (type == VTYPE_STRING)
                 event_packet.args.emplace_back(args->GetString(i).ToString());
-            else
-                event_packet.args.emplace_back(std::string{});
         }
 
 		network_.SendPacket(PacketType::ClientEmitEvent, event_packet);
@@ -347,8 +328,6 @@ bool BrowserClient::OnBeforeBrowse(CefRefPtr<CefBrowser> browser,
     if (frame && frame->IsMain() &&
         StripFragment(frame->GetURL().ToString()) != StripFragment(url))
     {
-        if (focus_)
-            focus_->SetInputFocus(browserId_, false);
         manager_.RequestTextureClear(browserId_);
     }
 
@@ -466,21 +445,14 @@ bool BrowserClient::OnConsoleMessage(CefRefPtr<CefBrowser> browser,
         default: level_str = "INFO"; break;
     }
     
-    const std::string msg_str = message.ToString();
-    if (msg_str.find("153") != std::string::npos ||
-        msg_str.find("playback") != std::string::npos ||
-        msg_str.find("ErrorNotSupported") != std::string::npos) {
+    if (message.ToString().find("153") != std::string::npos ||
+        message.ToString().find("playback") != std::string::npos ||
+        message.ToString().find("ErrorNotSupported") != std::string::npos) {
         LOG_ERROR("[VIDEO ERROR] [JS Console {}] {} ({}:{})", 
-            level_str, msg_str, source.ToString(), line);
-    } else if (level == LOGSEVERITY_ERROR) {
-        LOG_ERROR("[JS Console {}] {} ({}:{})",
-            level_str, msg_str, source.ToString(), line);
-    } else if (level == LOGSEVERITY_WARNING) {
-        LOG_WARN("[JS Console {}] {} ({}:{})",
-            level_str, msg_str, source.ToString(), line);
+            level_str, message.ToString(), source.ToString(), line);
     } else {
-        LOG_DEBUG("[JS Console {}] {} ({}:{})", 
-            level_str, msg_str, source.ToString(), line);
+        LOG_INFO("[JS Console {}] {} ({}:{})", 
+            level_str, message.ToString(), source.ToString(), line);
     }
     return false;
 }

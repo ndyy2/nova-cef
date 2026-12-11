@@ -632,13 +632,13 @@ void NetworkManager::CleanupTransport()
             ikcp_release(kcp_instance_);
             kcp_instance_ = nullptr;
         }
-        rx_key_.clear();
-        tx_key_.clear();
     }
 
     if (socket_.is_open())
         socket_.close(ignored);
 
+    rx_key_.clear();
+    tx_key_.clear();
     client_public_key_.clear();
     client_private_key_.clear();
     pending_finalize_pkt_ = HandshakeFinalizePacket{};

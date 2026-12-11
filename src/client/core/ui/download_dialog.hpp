@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <vector>
 #include <utility>
 #include <cstdint>
@@ -20,9 +21,11 @@ public:
     void Update(uint32_t index, uint64_t received);
     void ShowError(const char* filename, unsigned long status_code, int attempt, int max_retry);
     void Finish();
+    void Fail();
+    void Reset();
 
     void SetEnabled(bool enabled);
-    bool IsEnabled() const { return enabled_; }
+    bool IsEnabled() const { return enabled_.load(std::memory_order_acquire); }
 
 private:
     void EnsureLoaderVisible();
@@ -35,9 +38,9 @@ private:
     Samp* samp_;
     BrowserManager* browser_;
 
-    bool active_ = false;
-    bool enabled_ = true;
-    bool loader_visible_ = false;
+    std::atomic<bool> active_{false};
+    std::atomic<bool> enabled_{true};
+    std::atomic<bool> loader_visible_{false};
 
     std::vector<std::pair<std::string, size_t>> files_;
     std::vector<uint64_t> received_by_file_;

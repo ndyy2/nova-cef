@@ -87,11 +87,15 @@ void __fastcall NetGameHook::Hook_ProcessGameStuff(void* pThis, void* /*_edx*/)
 
     if (!s_self_->cef_download_triggered_ && state == DownloadState::AWAITING_TRIGGER)
     {
-        s_self_->cef_download_triggered_ = true;
         s_self_->resources_.TriggerDownload();
+        if (s_self_->resources_.GetState() != DownloadState::AWAITING_TRIGGER)
+            s_self_->cef_download_triggered_ = true;
     }
 
-    if (state != DownloadState::COMPLETED)
+    if (s_self_->resources_.GetState() == DownloadState::DOWNLOADING)
+        s_self_->resources_.CheckDownloadTimeout();
+
+    if (s_self_->resources_.GetState() != DownloadState::COMPLETED)
         return;
 
     if (s_self_->OnProcessGameStuffTick)

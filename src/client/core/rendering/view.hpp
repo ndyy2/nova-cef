@@ -32,6 +32,8 @@ public:
     cef_rect_t rect() const;
 
     void SetPosition(int x, int y) noexcept { posX_ = x; posY_ = y; }
+    int GetPosX() const noexcept { return posX_; }
+    int GetPosY() const noexcept { return posY_; }
     void SetActive(bool active) noexcept { active_ = active; }
     void SetFocused(bool focused) noexcept { focused_ = focused; }
     bool IsFocused() const noexcept { return focused_; }

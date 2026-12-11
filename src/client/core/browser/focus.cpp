@@ -43,7 +43,8 @@ void FocusManager::Update()
 
         if (entered_cef_focus || force_resync)
         {
-            while (::ShowCursor(TRUE) < 0) {}
+            // Bounded: Wine's ShowCursor counter can fail to converge and would hang the game thread.
+            for (int i = 0; i < 16 && ::ShowCursor(TRUE) < 0; ++i) {}
         }
     }
     else 
@@ -52,7 +53,7 @@ void FocusManager::Update()
         {
             CursorHook::Instance().SetForced(false);
 
-            while (::ShowCursor(FALSE) >= 0) {}
+            for (int i = 0; i < 16 && ::ShowCursor(FALSE) >= 0; ++i) {}
             ::SetCursor(nullptr);
 
             game->SetCursorMode(CMODE_NONE, TRUE);

@@ -346,6 +346,13 @@ bool ResourceManager::ProcessResourceDirectory(const std::string& resourceName, 
             return false;
         }
 
+        const std::string key_hash = CalculateSHA256FromData(encryption_key);
+        if (key_hash.empty())
+        {
+            LOG_ERROR("[ResourceManager] Failed to compute encryption key fingerprint for '%s'.", resourceName.c_str());
+            return false;
+        }
+
         bool needs_recompilation = true;
 
         const bool has_valid_manifest =
@@ -361,6 +368,10 @@ bool ResourceManager::ProcessResourceDirectory(const std::string& resourceName, 
         if (!has_valid_manifest)
         {
             LOG_DEBUG("[ResourceManager] No valid .pak or v%d manifest found for '%s', forcing recompilation.", RESOURCE_MANIFEST_VERSION, resourceName.c_str());
+        }
+        else if (manifest_data["pak"].value("key_hash", std::string{}) != key_hash)
+        {
+            LOG_INFO("[ResourceManager] Encryption key changed for resource '%s', recompilation needed.", resourceName.c_str());
         }
         else
         {
@@ -503,7 +514,8 @@ bool ResourceManager::ProcessResourceDirectory(const std::string& resourceName, 
             {"pak", {
                 {"path", pakInfo.relativePath},
                 {"size", pakInfo.fileSize},
-                {"hash", pakInfo.fileHash}
+                {"hash", pakInfo.fileHash},
+                {"key_hash", key_hash}
             }},
             {"files", files_manifest}
         };

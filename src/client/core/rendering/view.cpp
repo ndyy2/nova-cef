@@ -20,7 +20,7 @@ void View::InternalCreateTexture(int width, int height)
         return;
     }
 
-    wrapper_ = std::make_unique<ViewTexture>(device_, width, height, false);
+    wrapper_ = std::make_unique<ViewTexture>(device_, width, height);
     width_ = width;
     height_ = height;
 }
@@ -51,9 +51,25 @@ void View::UpdateTexture(const uint8_t* data, int bufferWidth, int bufferHeight,
     {
         width_ = bufferWidth;
         height_ = bufferHeight;
+        wrapper_->Update(data, bufferWidth, bufferHeight, false);
+        return;
     }
 
-    wrapper_->UpdateDirtyRects(data, bufferWidth, bufferHeight, dirtyRects, count, false);
+    if (count == 0 || !dirtyRects) 
+    {
+        LOG_DEBUG("[View] No dirty rects provided, performing full update");
+        wrapper_->Update(data, bufferWidth, bufferHeight, false);
+        return;
+    }
+
+    for (size_t i = 0; i < count; ++i)
+    {
+        const auto& r = dirtyRects[i];
+        if (r.width <= 0 || r.height <= 0) 
+            continue;
+
+        wrapper_->UpdatePartial(data, bufferWidth, bufferHeight, r.x, r.y, r.width, r.height, false);
+    }
 }
 
 void View::OnPaint(const void* buffer, int width, int height)
