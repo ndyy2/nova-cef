@@ -1,0 +1,256 @@
+name: Build & Release open.mp Server (Linux & Windows)
+
+on:
+  push:
+    branches: ['main']
+    tags: ['v*']
+  pull_request:
+    branches: ['main']
+  workflow_dispatch:
+    inputs:
+      build-type:
+        description: 'CMake build configuration'
+        required: true
+        default: 'Release'
+        type: choice
+        options:
+          - Release
+          - Debug
+      create-release:
+        description: 'Publish a GitHub Release with packaged open.mp server binaries'
+        required: false
+        default: false
+        type: boolean
+      release-tag:
+        description: 'Release tag (e.g. v1.4.2-port.1, required when create-release is enabled)'
+        required: false
+        default: 'v1.4.2-port.1'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  validate:
+    name: Validate inputs
+    runs-on: ubuntu-latest
+    outputs:
+      build_type: ${{ steps.resolve.outputs.build_type }}
+      should_release: ${{ steps.resolve.outputs.should_release }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      package_label: ${{ steps.resolve.outputs.package_label }}
+    steps:
+      - name: Resolve build and release parameters
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BUILD_TYPE="Release"
+          SHOULD_RELEASE="false"
+          RELEASE_TAG=""
+          PACKAGE_LABEL="v1.4.2-${GITHUB_SHA::7}"
+
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            BUILD_TYPE="${{ github.event.inputs.build-type }}"
+            if [[ "${{ github.event.inputs.create-release }}" == "true" ]]; then
+              SHOULD_RELEASE="true"
+              RELEASE_TAG="${{ github.event.inputs.release-tag }}"
+            fi
+          elif [[ "${{ github.ref_type }}" == "tag" ]]; then
+            SHOULD_RELEASE="true"
+            RELEASE_TAG="${{ github.ref_name }}"
+          fi
+
+          if [[ "$SHOULD_RELEASE" == "true" ]]; then
+            if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z._-]+)?$ ]]; then
+              echo "::error::Invalid release tag '$RELEASE_TAG'. Expected format like v1.4.2-port.1."
+              exit 1
+            fi
+            PACKAGE_LABEL="$RELEASE_TAG"
+          fi
+
+          echo "build_type=$BUILD_TYPE" >> "$GITHUB_OUTPUT"
+          echo "should_release=$SHOULD_RELEASE" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "package_label=$PACKAGE_LABEL" >> "$GITHUB_OUTPUT"
+
+  build-omp-server:
+    name: Build open.mp Server (${{ matrix.arch }})
+    needs: [validate]
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86, x64]
+    uses: ./.github/workflows/build-server-reusable.yml
+    with:
+      target: ServerOmp
+      arch: ${{ matrix.arch }}
+      build-type: ${{ needs.validate.outputs.build_type }}
+
+  package-and-release:
+    name: Package open.mp Server (Linux & Windows)
+    needs: [validate, build-omp-server]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download server build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: temp-assets
+
+      - name: Validate and package open.mp server binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          LABEL="${{ needs.validate.outputs.package_label }}"
+          INCLUDE_FILE="src/server/cef.inc"
+
+          if [[ ! -f "$INCLUDE_FILE" ]]; then
+            echo "::error::Pawn include file not found at $INCLUDE_FILE"
+            exit 1
+          fi
+
+          mkdir -p release-assets
+          mkdir -p package-omp-x86/components
+          mkdir -p package-omp-x64/components
+
+          copy_required_file() {
+            local source="$1"
+            local destination="$2"
+            local label="$3"
+
+            if [[ ! -f "$source" ]]; then
+              echo "::error::Missing $label: $source"
+              exit 1
+            fi
+
+            cp "$source" "$destination"
+            echo "Copied $label: $source -> $destination"
+          }
+
+          assert_pe_machine() {
+            local file="$1"
+            local expected="$2"
+
+            python3 - "$file" "$expected" <<'PYCODE'
+          import struct
+          import sys
+
+          path = sys.argv[1]
+          expected = sys.argv[2]
+
+          with open(path, "rb") as f:
+              f.seek(0x3C)
+              pe_offset = struct.unpack("<I", f.read(4))[0]
+              f.seek(pe_offset + 4)
+              machine = struct.unpack("<H", f.read(2))[0]
+
+          actual = {
+              0x014C: "x86",
+              0x8664: "x64",
+          }.get(machine, f"unknown:0x{machine:04X}")
+
+          if actual != expected:
+              print(f"::error::Invalid PE architecture for {path}. Expected {expected}, got {actual}")
+              sys.exit(1)
+
+          print(f"OK: {path} => {actual}")
+          PYCODE
+          }
+
+          assert_elf_class() {
+            local file="$1"
+            local expected="$2"
+
+            python3 - "$file" "$expected" <<'PYCODE'
+          import sys
+
+          path = sys.argv[1]
+          expected = sys.argv[2]
+
+          with open(path, "rb") as f:
+              ident = f.read(5)
+
+          if len(ident) < 5 or ident[:4] != b"\x7fELF":
+              print(f"::error::Not an ELF file: {path}")
+              sys.exit(1)
+
+          actual = {
+              1: "ELF32",
+              2: "ELF64",
+          }.get(ident[4], f"unknown:{ident[4]}")
+
+          if actual != expected:
+              print(f"::error::Invalid ELF class for {path}. Expected {expected}, got {actual}")
+              sys.exit(1)
+
+          print(f"OK: {path} => {actual}")
+          PYCODE
+          }
+
+          cp "$INCLUDE_FILE" package-omp-x86/cef.inc
+          cp "$INCLUDE_FILE" package-omp-x64/cef.inc
+
+          copy_required_file "temp-assets/server-ServerOmp-x86-Windows/Cef.dll" \
+            "package-omp-x86/components/Cef.dll" \
+            "open.mp Windows x86 component"
+
+          copy_required_file "temp-assets/server-ServerOmp-x86-Linux/Cef.so" \
+            "package-omp-x86/components/Cef.so" \
+            "open.mp Linux x86 component"
+
+          copy_required_file "temp-assets/server-ServerOmp-x64-Windows/Cef.dll" \
+            "package-omp-x64/components/Cef.dll" \
+            "open.mp Windows x64 component"
+
+          copy_required_file "temp-assets/server-ServerOmp-x64-Linux/Cef.so" \
+            "package-omp-x64/components/Cef.so" \
+            "open.mp Linux x64 component"
+
+          assert_pe_machine "package-omp-x86/components/Cef.dll" "x86"
+          assert_pe_machine "package-omp-x64/components/Cef.dll" "x64"
+          assert_elf_class "package-omp-x86/components/Cef.so" "ELF32"
+          assert_elf_class "package-omp-x64/components/Cef.so" "ELF64"
+
+          (cd package-omp-x86 && zip -r "../release-assets/cef-omp-${LABEL}-x86.zip" .)
+          (cd package-omp-x64 && zip -r "../release-assets/cef-omp-${LABEL}-x64.zip" .)
+
+          ls -la release-assets
+
+      - name: Upload packaged server artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: omp-server-packages-${{ needs.validate.outputs.package_label }}
+          path: release-assets/*.zip
+
+      - name: Publish GitHub Release
+        if: needs.validate.outputs.should_release == 'true'
+        uses: svenstaro/upload-release-action@v2
+        with:
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          tag: ${{ needs.validate.outputs.release_tag }}
+          file: release-assets/*.zip
+          file_glob: true
+          body: |
+            ## open.mp CEF Server Component (Linux & Windows) — based on v1.4.2
+
+            Server-only build with configurable UDP port (`cef.port` in `config.json`), compatible with the official **v1.4.2** CEF client.
+
+            ### Configuration (`config.json`)
+            ```json
+            "cef": {
+              "port": 0
+            }
+            ```
+            - `0` (default): automatic (`network.port + 2`)
+            - `1..65535`: custom UDP listen port
+
+            ### Included packages
+            - `cef-omp-${{ needs.validate.outputs.release_tag }}-x86.zip`: `cef.inc`, `components/Cef.dll` (Windows x86), `components/Cef.so` (Linux x86)
+            - `cef-omp-${{ needs.validate.outputs.release_tag }}-x64.zip`: `cef.inc`, `components/Cef.dll` (Windows x64), `components/Cef.so` (Linux x64)
+          prerelease: false
+          overwrite: true
