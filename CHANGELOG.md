@@ -1,4 +1,17 @@
 
+## [1.4.4](https://github.com/aurora-mp/omp-cef/compare/stash..v1.4.4) (2026-12-11)
+
+### ♻️ Refactoring
+
+- *(client)* Simplify renderer events and texture updates, harden resource handling - ([8311fec](https://github.com/aurora-mp/omp-cef/commit/8311fec8e48ba13815b2924e94fd6236aca61abe))
+
+### 🤖 CI
+
+- Add open.mp server build & release workflow - ([45d4aa1](https://github.com/aurora-mp/omp-cef/commit/45d4aa19b216c37a6ea754716f3601ca1d6d00d5))
+
+
+
+
 ## [1.4.2](https://github.com/aurora-mp/omp-cef/compare/v1.4.1..v1.4.2) (2026-11-24)
 
 ### 🧹 Chore
