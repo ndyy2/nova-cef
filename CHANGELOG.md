@@ -1,4 +1,13 @@
 
+## [1.4.5](https://github.com/aurora-mp/omp-cef/compare/v1.4.4..v1.4.5) (2026-12-18)
+
+### 🧹 Chore
+
+- *(deps)* Update CEF to 158.0.7 (Chromium 158.0.8127.108) - ([3a9eb39](https://github.com/aurora-mp/omp-cef/commit/3a9eb3923a92bf0fdaadae146c3e82aded39a13b))
+
+
+
+
 ## [1.4.4](https://github.com/aurora-mp/omp-cef/compare/stash..v1.4.4) (2026-12-11)
 
 ### ♻️ Refactoring
