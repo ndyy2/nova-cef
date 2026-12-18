@@ -3,7 +3,7 @@
 ![Version](https://img.shields.io/github/v/release/ndyy2/nova-cef?include_prereleases&label=version)
 ![License](https://img.shields.io/github/license/ndyy2/nova-cef)
 [![Wiki](https://img.shields.io/badge/docs-wiki-blue)](https://github.com/aurora-mp/omp-cef/wiki)
-![CEF](https://img.shields.io/badge/CEF-158.0.3-blue)
+![CEF](https://img.shields.io/badge/CEF-158.0.7-blue)
 ![SA--MP](https://img.shields.io/badge/SA--MP-0.3.7%20%7C%200.3.DL-orange)
 ![open.mp](https://img.shields.io/badge/open.mp-supported-brightgreen)
 
@@ -44,7 +44,7 @@ https://github.com/aurora-mp/omp-cef/wiki
 ## Current CEF version
 
 ```txt
-158.0.3+g8c29be2+chromium-158.0.8127.18
+158.0.7+g8900448+chromium-158.0.8127.108
 ```
 
 ## Repository layout
