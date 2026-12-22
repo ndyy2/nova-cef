@@ -1,4 +1,13 @@
 
+## [1.4.6](https://github.com/aurora-mp/omp-cef/compare/v1.4.5..v1.4.6) (2026-12-22)
+
+### ✨ Features
+
+- *(server)* Allow packing .webp resources in manifest - ([65247b1](https://github.com/aurora-mp/omp-cef/commit/65247b13e97085dbb4ef1e740d23aac61dd6bced))
+
+
+
+
 ## [1.4.5](https://github.com/aurora-mp/omp-cef/compare/v1.4.4..v1.4.5) (2026-12-18)
 
 ### 🧹 Chore
