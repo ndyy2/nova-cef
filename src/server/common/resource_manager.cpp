@@ -58,6 +58,7 @@ namespace
             ".gif",
             ".svg",
             ".ico",
+            ".webp",
             ".mp3",
             ".ogg",
             ".wav",
